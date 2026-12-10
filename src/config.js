@@ -19,6 +19,18 @@ const list = (key) =>
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
+// Local-only conveniences (dev login, auto-tick, the Vite redirect) also require the app to be
+// running on localhost, so a host that forgets NODE_ENV=production still can't switch them on.
+const appUrl = need('APP_URL', 'http://localhost:4000').replace(/\/$/, '');
+const isLocal = (() => {
+  try {
+    return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(appUrl).hostname);
+  } catch {
+    return false;
+  }
+})();
+const localOnly = !isProd && isLocal;
+
 export const config = {
   env,
   isProd,
@@ -26,9 +38,9 @@ export const config = {
   port: num('PORT', 4000),
 
   // Public URL of this server: used for the OAuth callback and unsubscribe links.
-  appUrl: need('APP_URL', 'http://localhost:4000').replace(/\/$/, ''),
+  appUrl,
   // Where to send the browser after sign-in (the Vite dev server locally; same as appUrl in production).
-  clientUrl: (process.env.CLIENT_URL || (isProd ? '' : 'http://localhost:5173')).replace(/\/$/, ''),
+  clientUrl: (process.env.CLIENT_URL || (localOnly ? 'http://localhost:5173' : '')).replace(/\/$/, ''),
 
   mongoUri: need('MONGODB_URI', 'mongodb://127.0.0.1:27017/bulkmailer'),
   sessionSecret: need('SESSION_SECRET', 'dev-session-secret-change-me'),
@@ -52,10 +64,10 @@ export const config = {
   // 'gmail' sends for real. 'fake' records sends in memory: for local dev and tests.
   sendMode: process.env.SEND_MODE || (isProd ? 'gmail' : 'fake'),
   // Local-only shortcut: /auth/dev-login?email=… signs in without Google. Never on in production.
-  devLogin: !isProd && process.env.DEV_LOGIN !== 'false',
+  devLogin: localOnly && process.env.DEV_LOGIN !== 'false',
   // Local only: the server ticks itself, so no cron or `npm run tick` is needed.
   // Never in production: cron-job.org drives ticks there, and two sources would double the pace.
-  autoTick: !isProd && process.env.AUTO_TICK === 'true',
+  autoTick: localOnly && process.env.AUTO_TICK === 'true',
   autoTickSeconds: num('AUTO_TICK_SECONDS', 60),
 
   timezone: process.env.TIMEZONE || 'Asia/Kolkata',

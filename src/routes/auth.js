@@ -6,7 +6,7 @@ import { AppError, badRequest, forbidden, notFound } from '../lib/errors.js';
 import { encrypt, safeEqual } from '../lib/crypto.js';
 import { authUrl, exchangeCode } from '../lib/google.js';
 import { domainOf, isValidEmail, normalizeEmail } from '../lib/emails.js';
-import { ensureOwnSender } from '../services/senders.js';
+import { connectMailbox, ensureOwnSender } from '../services/senders.js';
 
 export const authRouter = Router();
 
@@ -43,12 +43,25 @@ authRouter.get('/config', (req, res) => {
 authRouter.get('/google', (req, res) => {
   // `state` ties the callback to this browser, so nobody can sign you in as them (CSRF).
   const state = randomBytes(16).toString('hex');
-  req.session = { ...(req.session || {}), oauthState: state };
+  // `connecting: undefined` drops any half-finished "Connect another Gmail" from this browser.
+  req.session = { ...(req.session || {}), oauthState: state, connecting: undefined };
   // Ask for consent again when we have no usable refresh token for this person.
   res.redirect(authUrl({ state, forceConsent: req.query.reconnect === '1' || req.query.consent === '1' }));
 });
 
+// "Connect another Gmail": a signed-in person adds a mailbox they can sign in to as a sender.
+// Their own Bulk Mailer session is unchanged. ?email= pre-fills Google's picker (reconnecting).
+authRouter.get('/google/connect', async (req, res) => {
+  const user = req.session?.userId && (await User.findById(req.session.userId).lean());
+  if (!user) return res.redirect('/');
+  const state = randomBytes(16).toString('hex');
+  req.session = { userId: String(user._id), oauthState: state, connecting: true };
+  const hint = req.query.email ? normalizeEmail(req.query.email) : '';
+  res.redirect(authUrl({ state, chooseAccount: true, loginHint: isValidEmail(hint) ? hint : '' }));
+});
+
 authRouter.get('/google/callback', async (req, res, next) => {
+  const connecting = Boolean(req.session?.connecting && req.session?.userId);
   try {
     const expected = req.session?.oauthState;
     if (!expected || !req.query.state || !safeEqual(String(req.query.state), expected)) throw badRequest('Sign-in expired. Please try again.');
@@ -61,6 +74,14 @@ authRouter.get('/google/callback', async (req, res, next) => {
       throw forbidden(`Only ${config.allowedDomain} accounts can use this tool.`);
     }
 
+    if (connecting) {
+      const user = await User.findById(req.session.userId);
+      if (!user) throw badRequest('Sign-in expired. Please sign in to Bulk Mailer again.');
+      await connectMailbox(user, g);
+      req.session = { userId: String(user._id) };
+      return res.redirect(`${config.clientUrl || ''}/senders?connected=${encodeURIComponent(g.email)}`);
+    }
+
     const existing = await User.findOne({ email: g.email }, '+refreshToken').lean();
     // Google sends a refresh token only on the consent screen; without one we can't send for them.
     if (!g.refreshToken && !existing?.refreshToken) return res.redirect('/auth/google?consent=1');
@@ -69,6 +90,11 @@ authRouter.get('/google/callback', async (req, res, next) => {
     res.redirect(afterLogin());
   } catch (err) {
     if (err instanceof AppError) {
+      if (connecting) {
+        // Keep them signed in to Bulk Mailer; only the connection failed.
+        req.session = { userId: req.session.userId };
+        return res.status(err.status).type('html').send(messagePage('Could not connect that Gmail', err.message, `${config.clientUrl || ''}/senders`));
+      }
       req.session = null;
       return res.status(err.status).type('html').send(messagePage('Could not sign in', err.message, '/auth/google'));
     }

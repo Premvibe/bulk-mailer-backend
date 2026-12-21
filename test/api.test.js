@@ -32,7 +32,9 @@ after(async () => {
 // A tiny cookie-keeping client, one per person.
 function client() {
   let cookie = '';
-  return async function call(method, path, body, headers = {}) {
+  call.cookie = () => cookie;
+  return call;
+  async function call(method, path, body, headers = {}) {
     const res = await fetch(base + path, {
       method,
       redirect: 'manual',
@@ -43,8 +45,9 @@ function client() {
     if (set.length) cookie = set.map((c) => c.split(';')[0]).join('; ');
     const type = res.headers.get('content-type') || '';
     return { status: res.status, body: type.includes('json') ? await res.json() : await res.text() };
-  };
+  }
 }
+const cookieOf = async (call) => call.cookie();
 
 const tick = () => fetch(`${base}/api/tick`, { method: 'POST', headers: { 'x-tick-key': 'test-tick' } }).then((r) => r.json());
 const csv = (emails) => 'Name,Email\n' + emails.map((e, i) => `Person ${i},${e}`).join('\n');
@@ -326,6 +329,63 @@ test('every person sees only their own data; admins can see everyone', async () 
   const sam = accounts.find((a) => a.id === samId);
   assert.equal(sam.campaigns, mine.length);
   assert.equal(sam.sent30, samStats.totals.sent);
+});
+
+test('connect another Gmail: one login sends from several mailboxes', async () => {
+  const { connectMailbox, credentialsFor } = await import('../src/services/senders.js');
+  const { User, Sender } = models;
+
+  // Not signed in: nothing to connect to.
+  assert.equal((await client()('GET', '/auth/google/connect')).status, 302);
+  // Signed in: off to Google's account picker, with consent so Google returns sending access.
+  const go = await fetch(`${base}/auth/google/connect?email=info@org.org`, { redirect: 'manual', headers: { cookie: await cookieOf(staff) } });
+  const url = new URL(go.headers.get('location'));
+  assert.equal(url.hostname, 'accounts.google.com');
+  assert.equal(url.searchParams.get('prompt'), 'consent select_account');
+  assert.equal(url.searchParams.get('login_hint'), 'info@org.org');
+
+  // What the Google callback does once Sam has signed in to info@ with Google.
+  const sam = await User.findOne({ email: 'sam@org.org' });
+  await assert.rejects(connectMailbox(sam, { email: 'info@org.org', name: 'Info' }), /did not grant/);
+  await connectMailbox(sam, { email: 'Info@org.org', name: 'Info', refreshToken: 'tok-info' });
+
+  const samSenders = (await staff('GET', '/api/senders?mine=1')).body;
+  const info = samSenders.find((s) => s.email === 'info@org.org');
+  assert.ok(info, 'connected mailbox is offered in the wizard');
+  assert.equal(info.linked, true);
+  assert.equal(info.status, 'connected');
+  assert.equal(samSenders.find((s) => s.email === 'sam@org.org').linked, false);
+  assert.deepEqual(await credentialsFor(await Sender.findById(info.id)), { refreshToken: 'tok-info' });
+  // Nobody else can send from it.
+  const theirs = await admin('POST', '/api/campaigns', { name: 'x', subject: 'Hi', body: 'b', senderId: info.id, csv: csv(['z@x.com']) });
+  assert.equal(theirs.status, 400);
+
+  // Sends go out from the connected address; Gmail refusing its access pauses only that mailbox.
+  const created = await staff('POST', '/api/campaigns', { name: 'From info', subject: 'Hi', body: 'Hi', senderId: info.id, ratePerMin: 5, csv: csv(['ok1@x.com', 'fail-auth@x.com']) });
+  assert.equal(created.status, 201);
+  await tick();
+  assert.ok(outbox.some((m) => m.to === 'ok1@x.com' && m.from === 'info@org.org'));
+  const c = (await staff('GET', `/api/campaigns/${created.body.campaign.id}`)).body;
+  assert.equal(c.pauseReason, 'auth');
+  assert.equal((await Sender.findById(info.id)).tokenStatus, 'reauth');
+  assert.equal((await User.findById(sam._id)).tokenStatus, 'none', "Sam's own sign-in is untouched");
+  // Reconnecting restores access.
+  await connectMailbox(sam, { email: 'info@org.org', refreshToken: 'tok-info-2' });
+  assert.equal((await Sender.findById(info.id)).tokenStatus, 'ok');
+
+  // Connecting your own address just refreshes your own sign-in.
+  await connectMailbox(sam, { email: 'sam@org.org', refreshToken: 'tok-sam' });
+  assert.equal((await User.findById(sam._id)).tokenStatus, 'ok');
+
+  // Disconnect: only the owner (or an admin), and never the login's own mailbox.
+  const own = samSenders.find((s) => s.email === 'sam@org.org');
+  assert.equal((await staff('DELETE', `/api/senders/${own.id}`)).status, 400);
+  assert.equal((await staff('DELETE', `/api/senders/${adminSenderId}`)).status, 404);
+  assert.equal((await staff('DELETE', `/api/senders/${info.id}`)).status, 200);
+  assert.ok(!(await staff('GET', '/api/senders?mine=1')).body.some((s) => s.email === 'info@org.org'));
+  const gone = await Sender.findById(info.id).select('+refreshToken');
+  assert.equal(gone.active, false);
+  assert.equal(gone.refreshToken, undefined);
 });
 
 test('unknown API routes and logout', async () => {

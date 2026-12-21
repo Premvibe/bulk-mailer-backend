@@ -13,14 +13,16 @@ export function oauthClient(refreshToken) {
   return client;
 }
 
-export function authUrl({ state, forceConsent }) {
+export function authUrl({ state, forceConsent, chooseAccount, loginHint }) {
   return oauthClient().generateAuthUrl({
     access_type: 'offline', // we need a refresh token to send while the person is away
     scope: config.google.scopes,
     state,
     include_granted_scopes: true,
     // Google only returns a refresh token on the consent screen.
-    prompt: forceConsent ? 'consent' : 'select_account',
+    // chooseAccount: connecting another mailbox, so always offer the account picker too.
+    prompt: chooseAccount ? 'consent select_account' : forceConsent ? 'consent' : 'select_account',
+    login_hint: loginHint || undefined,
     hd: config.allowedDomain || undefined, // pre-selects the Workspace account
   });
 }

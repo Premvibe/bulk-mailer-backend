@@ -7,7 +7,7 @@ import { ownerScope } from '../middleware/scope.js';
 import { runTick } from '../queue/tick.js';
 import { analyzeRecipients } from '../services/recipients.js';
 import { createCampaign, exportCampaignCsv, getCampaign, listCampaigns, sendTest, setCampaignStatus } from '../services/campaigns.js';
-import { createSender, listSenders, updateSender } from '../services/senders.js';
+import { createSender, disconnectSender, listSenders, updateSender } from '../services/senders.js';
 import { addSuppression, listSuppressions, removeSuppression } from '../services/suppression.js';
 import { accountInsights, attention, navCounts, overview } from '../services/stats.js';
 
@@ -88,6 +88,10 @@ apiRouter.post('/senders', requireAdmin, async (req, res) => {
 });
 apiRouter.patch('/senders/:id', requireAdmin, async (req, res) => {
   res.json(await updateSender(req.params.id, req.body || {}));
+});
+// Disconnect a mailbox connected with "Connect another Gmail" (its owner or an admin).
+apiRouter.delete('/senders/:id', async (req, res) => {
+  res.json(await disconnectSender(req.params.id, req.user));
 });
 
 apiRouter.get('/suppressions', async (req, res) => {

@@ -3,14 +3,15 @@ import { DailyCount, Sender, User } from '../models/index.js';
 import { badRequest, notFound } from '../lib/errors.js';
 import { isValidEmail, normalizeEmail } from '../lib/emails.js';
 import { dayKey } from '../lib/time.js';
-import { decrypt } from '../lib/crypto.js';
+import { decrypt, encrypt } from '../lib/crypto.js';
 
 // Whether a sender can send right now, and if not, why.
 export function senderStatus(sender, user) {
   if (!sender.active) return 'inactive';
   if (sender.provider === 'ses') return 'verified';
   if (config.sendMode === 'fake') return 'connected';
-  return user?.tokenStatus === 'ok' ? 'connected' : 'reauth';
+  const tokenStatus = sender.linked ? sender.tokenStatus : user?.tokenStatus;
+  return tokenStatus === 'ok' ? 'connected' : 'reauth';
 }
 
 export async function sentToday(senderId, now = new Date()) {
@@ -34,6 +35,9 @@ export function senderView(sender, { count = 0, status }) {
     sentToday: count,
     status,
     active: sender.active,
+    // A mailbox connected to this login (can be reconnected or disconnected), not the login's own.
+    linked: Boolean(sender.linked),
+    ownerId: sender.user ? String(sender.user._id || sender.user) : null,
   };
 }
 
@@ -95,12 +99,56 @@ function validCap(provider, value) {
 
 // Credentials the provider needs to send as this sender.
 export async function credentialsFor(sender) {
-  if (sender.provider !== 'gmail' || !sender.user) return {};
-  const user = await User.findById(sender.user).select('+refreshToken tokenStatus');
+  if (sender.provider !== 'gmail') return {};
+  if (sender.linked) {
+    const s = await Sender.findById(sender._id).select('+refreshToken');
+    return s?.refreshToken ? { refreshToken: decrypt(s.refreshToken) } : {};
+  }
+  if (!sender.user) return {};
+  const user = await User.findById(sender.user._id || sender.user).select('+refreshToken tokenStatus');
   if (!user?.refreshToken) return {};
   return { refreshToken: decrypt(user.refreshToken), userId: user._id };
 }
 
 export async function markNeedsReauth(sender) {
-  if (sender.user) await User.updateOne({ _id: sender.user }, { tokenStatus: 'reauth' });
+  if (sender.linked) return Sender.updateOne({ _id: sender._id }, { tokenStatus: 'reauth' });
+  if (sender.user) await User.updateOne({ _id: sender.user._id || sender.user }, { tokenStatus: 'reauth' });
 }
+
+/**
+ * "Connect another Gmail": `user` just proved access to the mailbox `account` by signing in to
+ * it with Google, so it becomes a sender they can pick. Connecting a mailbox that another login
+ * had moves it to this one (Google sign-in is the proof of access). Reconnecting refreshes access.
+ */
+export async function connectMailbox(user, { email, name, refreshToken }) {
+  email = normalizeEmail(email);
+  if (!refreshToken) throw badRequest('Google did not grant sending access. Please try again and allow “Send email on your behalf”.');
+  if (email === user.email) {
+    // Their own mailbox: same as signing in again.
+    await User.updateOne({ _id: user._id }, { refreshToken: encrypt(refreshToken), tokenStatus: 'ok' });
+    return ensureOwnSender(user);
+  }
+  const access = { user: user._id, linked: true, refreshToken: encrypt(refreshToken), tokenStatus: 'ok', active: true };
+  const existing = await Sender.findOne({ email });
+  if (existing) {
+    Object.assign(existing, access);
+    return existing.save();
+  }
+  return Sender.create({ name: name || email, email, provider: 'gmail', dailyCap: config.sending.defaultGmailCap, ...access });
+}
+
+// Removes a connected mailbox from this login. Its campaigns pause; history stays.
+export async function disconnectSender(id, user) {
+  const s = mongooseId(id) && (await Sender.findById(id));
+  if (!s) throw notFound('Sender not found');
+  if (user.role !== 'admin' && String(s.user) !== String(user._id)) throw notFound('Sender not found');
+  if (!s.linked) throw badRequest('This is the account’s own mailbox. It can’t be disconnected here.');
+  s.active = false;
+  s.linked = false;
+  s.tokenStatus = 'none';
+  s.refreshToken = undefined;
+  await s.save();
+  return { ok: true };
+}
+
+const mongooseId = (id) => /^[a-f\d]{24}$/i.test(String(id));

@@ -74,6 +74,23 @@ authRouter.get('/google/callback', async (req, res, next) => {
       throw forbidden(`Only ${config.allowedDomain} accounts can use this tool.`);
     }
 
+    if (!g.canSend) {
+      // Send them straight back to Google's consent screen, with the box to tick explained first.
+      const retry = connecting ? `/auth/google/connect?email=${encodeURIComponent(g.email)}` : '/auth/google?consent=1';
+      const keep = connecting ? { userId: req.session.userId } : null;
+      req.session = keep;
+      return res
+        .status(403)
+        .type('html')
+        .send(
+          messagePage(
+            'Please allow sending email',
+            `Bulk Mailer needs permission to send email from ${g.email}. On Google's screen, tick the box “Send email on your behalf”, then press Continue.`,
+            retry,
+          ),
+        );
+    }
+
     if (connecting) {
       const user = await User.findById(req.session.userId);
       if (!user) throw badRequest('Sign-in expired. Please sign in to Bulk Mailer again.');

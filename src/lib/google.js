@@ -2,6 +2,7 @@ import { OAuth2Client } from 'google-auth-library';
 import { config } from '../config.js';
 
 export const callbackUrl = () => `${config.appUrl}/auth/google/callback`;
+export const SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send';
 
 export function oauthClient(refreshToken) {
   const client = new OAuth2Client({
@@ -41,5 +42,7 @@ export async function exchangeCode(code) {
     name: p.name || p.email,
     picture: p.picture,
     refreshToken: tokens.refresh_token || null,
+    // Google's consent screen lets people untick "Send email on your behalf"; without it we can't send.
+    canSend: String(tokens.scope || '').split(' ').includes(SEND_SCOPE),
   };
 }
